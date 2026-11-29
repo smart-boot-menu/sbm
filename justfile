@@ -248,3 +248,74 @@ clean-dry-run:
     @echo "Safe manual actions when needed:"
     @echo "  just builder-trim                  # Reclaim deleted guest blocks in builder disk.qcow2"
     @echo "  cargo clean --dry-run              # Inspect per-repo Cargo artifacts before cleaning"
+
+# Build, sign with the local development key, and deploy to a paired Recovery Linux.
+[group('4-level3-integration')]
+[positional-arguments]
+deploy component mode *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    component=$1
+    mode=$2
+    shift 2
+    workspace="{{root}}"
+    arch="${SBM_DEPLOY_ARCH:-x86_64}"
+    cli="${SBM_MANAGER_CLI:-sbm-manager-cli}"
+    case "$arch" in
+      x86_64|aarch64) ;;
+      *) echo "SBM_DEPLOY_ARCH must be x86_64 or aarch64" >&2; exit 2 ;;
+    esac
+    target_args=()
+    deployment_args=()
+    promote_args=()
+    force_direct=false
+    while (( $# )); do
+      case "$1" in
+        --host|--port|--token) target_args+=("$1" "${2:?missing target option value}"); shift ;;
+        --host=*|--port=*|--token=*) target_args+=("$1") ;;
+        --bitlocker-key-ready) promote_args+=("$1"); deployment_args+=("$1") ;;
+        --force-direct) force_direct=true; deployment_args+=("$1") ;;
+        *) deployment_args+=("$1") ;;
+      esac
+      shift
+    done
+    case "$component/$mode" in
+      all/storage)
+        for arg in "${deployment_args[@]}"; do
+          if [[ "$arg" == --reboot ]]; then
+            echo "Reboot after the full deployment has completed" >&2
+            exit 2
+          fi
+        done
+        for name in recovery-ui ctl installer uefi-boot uefi-ui cored; do
+          just --justfile "{{justfile()}}" deploy "$name" storage "${target_args[@]}" "${deployment_args[@]}"
+        done
+        "$cli" component status "${target_args[@]}"
+        exit
+        ;;
+      recovery-ui/ram|recovery-ui/storage) repo=sbm-core; package=sbm-recovery-ui; binary=sbm-recovery-ui ;;
+      ctl/ram|ctl/storage) repo=sbm-core; package=sbm-cored; binary=sbm-ctl ;;
+      installer/ram|installer/storage) repo=install; package=sbm-live; binary=sbm-live ;;
+      cored/ram|cored/storage) repo=sbm-core; package=sbm-cored; binary=sbm-cored ;;
+      uefi-boot/trial|uefi-boot/storage|uefi-ui/trial|uefi-ui/storage)
+        if [[ "$component/$mode" == uefi-boot/storage && "$force_direct" == false ]]; then
+          for arg in "${deployment_args[@]}"; do
+            if [[ "$arg" == --reboot ]]; then promote_args+=("$arg"); fi
+          done
+          "$cli" component promote uefi-boot "${target_args[@]}" "${promote_args[@]}"
+          exit
+        fi
+        repo=sbm-uefi; package=sbm-app; binary=sbm.efi
+        ;;
+      *) echo "Unsupported deployment: $component $mode" >&2; exit 2 ;;
+    esac
+    cd "$workspace/$repo"
+    if [[ "$repo" == sbm-uefi ]]; then
+      target="$arch-unknown-uefi"
+      SBM_PRODUCTION_TRUST="${SBM_PRODUCTION_TRUST:-0}" cargo build --release --target "$target" -p "$package" --bin sbm
+    else
+      target="$arch-unknown-linux-musl"
+      cargo zigbuild --release --target "$target" -p "$package" --bin "$binary"
+    fi
+    artifact="${CARGO_TARGET_DIR:-target}/$target/release/$binary"
+    "$cli" component deploy "$component" --to "$mode" --artifact "$artifact" --sign "${target_args[@]}" "${deployment_args[@]}"
